@@ -4,7 +4,7 @@
 import mineflayer from "mineflayer";
 import { pathfinder } from "mineflayer-pathfinder";
 import armorManager from "mineflayer-armor-manager";
-import autoEat from "mineflayer-auto-eat";
+import { loader as autoEat } from "mineflayer-auto-eat";
 
 import config from "../config.js";
 import { createLogger } from "../utils/logger.js";

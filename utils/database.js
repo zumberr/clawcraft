@@ -1,5 +1,5 @@
 // ClawCraft - Database Wrapper
-// SQLite wrapper using Bun's built-in SQLite or better-sqlite3 fallback
+// SQLite wrapper using Bun's built-in bun:sqlite
 
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
