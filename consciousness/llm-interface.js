@@ -5,11 +5,42 @@ import { createLogger } from '../utils/logger.js';
 
 const log = createLogger('LLM');
 
+const DEFAULT_TIMEOUT_MS = 30000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 500;
+
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function isRetryableError(err) {
+  if (typeof err?.status === 'number') {
+    return isRetryableStatus(err.status);
+  }
+  return err?.name === 'TimeoutError' || err?.name === 'AbortError' || err instanceof TypeError;
+}
+
 export function createLLMInterface(llmConfig) {
-  const { provider, model, apiKey, baseUrl, maxTokens, temperature } = llmConfig;
+  const {
+    provider,
+    model,
+    apiKey,
+    baseUrl,
+    maxTokens,
+    temperature,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    maxRetries = DEFAULT_MAX_RETRIES,
+    retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
+    fetchImpl = fetch,
+  } = llmConfig;
 
   let totalTokensUsed = 0;
   let callCount = 0;
+
+  async function fetchWithTimeout(url, init, reqTimeoutMs) {
+    const signal = reqTimeoutMs > 0 ? AbortSignal.timeout(reqTimeoutMs) : undefined;
+    return await fetchImpl(url, { ...init, signal });
+  }
 
   /**
    * Send a prompt to the LLM and get a response
@@ -20,38 +51,51 @@ export function createLLMInterface(llmConfig) {
       maxResponseTokens = maxTokens,
       temp = temperature,
       jsonMode = false,
+      reqTimeoutMs = timeoutMs,
     } = options;
 
     callCount++;
     const startTime = performance.now();
 
-    try {
-      let response;
-
+    const executeProvider = async () => {
       switch (provider) {
         case 'anthropic':
-          response = await callAnthropic(messages, { systemPrompt, maxResponseTokens, temp });
-          break;
+          return await callAnthropic(messages, { systemPrompt, maxResponseTokens, temp, reqTimeoutMs });
         case 'openai':
-          response = await callOpenAI(messages, { systemPrompt, maxResponseTokens, temp, jsonMode });
-          break;
+          return await callOpenAI(messages, { systemPrompt, maxResponseTokens, temp, jsonMode, reqTimeoutMs });
         case 'local':
-          response = await callLocal(messages, { systemPrompt, maxResponseTokens, temp });
-          break;
+          return await callLocal(messages, { systemPrompt, maxResponseTokens, temp, reqTimeoutMs });
         default:
           throw new Error(`Unknown LLM provider: ${provider}`);
       }
+    };
 
-      const elapsed = Math.round(performance.now() - startTime);
-      totalTokensUsed += response.tokensUsed ?? 0;
+    let lastError;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        const response = await executeProvider();
+        const elapsed = Math.round(performance.now() - startTime);
+        totalTokensUsed += response.tokensUsed ?? 0;
 
-      log.debug(`LLM response (${elapsed}ms, ~${response.tokensUsed ?? '?'} tokens)`);
+        log.debug(`LLM response (${elapsed}ms, ~${response.tokensUsed ?? '?'} tokens)`);
 
-      return response;
-    } catch (err) {
-      log.error(`LLM call failed: ${err.message}`);
-      throw err;
+        return response;
+      } catch (err) {
+        lastError = err;
+        const canRetry = attempt < maxRetries && isRetryableError(err);
+        if (!canRetry) {
+          log.error(`LLM call failed: ${err.message}`);
+          throw err;
+        }
+        const delay = retryBaseDelayMs * (2 ** attempt);
+        log.warn(`LLM call attempt ${attempt + 1} failed (${err.message}), retrying in ${delay}ms...`);
+        if (delay > 0) {
+          await new Promise((r) => setTimeout(r, delay));
+        }
+      }
     }
+
+    throw lastError;
   }
 
   async function callAnthropic(messages, opts) {
@@ -71,7 +115,7 @@ export function createLLMInterface(llmConfig) {
       body.system = opts.systemPrompt;
     }
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -79,11 +123,13 @@ export function createLLMInterface(llmConfig) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify(body),
-    });
+    }, opts.reqTimeoutMs);
 
     if (!res.ok) {
       const error = await res.text();
-      throw new Error(`Anthropic API error (${res.status}): ${error}`);
+      const err = new Error(`Anthropic API error (${res.status}): ${error}`);
+      err.status = res.status;
+      throw err;
     }
 
     const data = await res.json();
@@ -115,18 +161,20 @@ export function createLLMInterface(llmConfig) {
       body.response_format = { type: 'json_object' };
     }
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify(body),
-    });
+    }, opts.reqTimeoutMs);
 
     if (!res.ok) {
       const error = await res.text();
-      throw new Error(`OpenAI API error (${res.status}): ${error}`);
+      const err = new Error(`OpenAI API error (${res.status}): ${error}`);
+      err.status = res.status;
+      throw err;
     }
 
     const data = await res.json();
@@ -147,7 +195,7 @@ export function createLLMInterface(llmConfig) {
     }
     formattedMessages.push(...messages);
 
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -159,10 +207,12 @@ export function createLLMInterface(llmConfig) {
           num_predict: opts.maxResponseTokens,
         },
       }),
-    });
+    }, opts.reqTimeoutMs);
 
     if (!res.ok) {
-      throw new Error(`Local LLM error (${res.status})`);
+      const err = new Error(`Local LLM error (${res.status})`);
+      err.status = res.status;
+      throw err;
     }
 
     const data = await res.json();

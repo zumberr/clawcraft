@@ -6,3 +6,4 @@ data/clawcraft.log
 .env
 *.log
 bun.lockb
+.claude/

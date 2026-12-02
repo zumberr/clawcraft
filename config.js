@@ -38,6 +38,8 @@ export const config = Object.freeze({
     baseUrl: env('LLM_BASE_URL', ''),
     maxTokens: parseInt(env('LLM_MAX_TOKENS', '2048'), 10),
     temperature: parseFloat(env('LLM_TEMPERATURE', '0.7')),
+    timeoutMs: parseInt(env('LLM_TIMEOUT_MS', '30000'), 10),
+    maxRetries: parseInt(env('LLM_MAX_RETRIES', '2'), 10),
   }),
 
   // --- Discord ---
